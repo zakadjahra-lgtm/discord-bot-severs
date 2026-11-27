@@ -1,11 +1,14 @@
 """
 FalixNodes Discord Bot
-Control your FalixNodes servers (start / stop / restart / kill / status) from Discord.
+Control your FalixNodes servers (start / stop / restart / kill / status) from Discord
+and chat with ChatGPT (/ask).
 
 Secrets are read from environment variables or a .env file next to the program:
     DISCORD_TOKEN       - your Discord bot token
     FALIX_API_KEY       - your FalixNodes API key (flx_live_...)
     ALLOWED_USER_IDS    - comma separated Discord user IDs allowed to use the bot
+    OPENAI_API_KEY      - (optional) OpenAI key for /ask; OPENAI_MODEL defaults to gpt-4o-mini
+    AUTOSTART           - (optional) set to 0 to disable start-with-Windows
 """
 
 import os
@@ -64,6 +67,11 @@ ALLOWED_USER_IDS = {
     int(x) for x in os.getenv("ALLOWED_USER_IDS", "").replace(" ", "").split(",") if x.isdigit()
 }
 API_BASE = "https://client.falixnodes.net/api/v2"
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
+OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip()
+AI_SYSTEM_PROMPT = os.getenv(
+    "AI_SYSTEM_PROMPT", "You are a helpful assistant inside a Discord bot. Reply in the user's language, concisely."
+)
 
 if not DISCORD_TOKEN or not FALIX_API_KEY:
     print("ERROR: DISCORD_TOKEN and FALIX_API_KEY must be set (see .env.example).")
@@ -75,6 +83,62 @@ if not ALLOWED_USER_IDS:
           "otherwise nobody could be trusted to control your servers.")
     input("Press Enter to exit...")
     sys.exit(1)
+
+
+# ---------------------------------------------------------------------------
+# Auto-start with Windows (runs the exe when the PC is turned on)
+# ---------------------------------------------------------------------------
+def enable_autostart():
+    if os.getenv("AUTOSTART", "1") == "0" or not getattr(sys, "frozen", False) or os.name != "nt":
+        return
+    try:
+        import winreg
+
+        key = winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", 0, winreg.KEY_ALL_ACCESS
+        )
+        exe = f'"{sys.executable}"'
+        try:
+            current, _ = winreg.QueryValueEx(key, "FalixBot")
+        except FileNotFoundError:
+            current = None
+        if current != exe:
+            winreg.SetValueEx(key, "FalixBot", 0, winreg.REG_SZ, exe)
+            print("Auto-start enabled: the bot will start when Windows starts. (Set AUTOSTART=0 in .env to disable.)")
+        winreg.CloseKey(key)
+    except Exception as e:
+        print(f"Could not enable auto-start: {e}")
+
+
+enable_autostart()
+
+
+# ---------------------------------------------------------------------------
+# ChatGPT (OpenAI) client
+# ---------------------------------------------------------------------------
+HISTORY: dict[int, list] = {}  # per-user conversation memory
+MAX_HISTORY = 12
+
+
+async def ask_openai(user_id: int, prompt: str) -> str:
+    history = HISTORY.setdefault(user_id, [])
+    history.append({"role": "user", "content": prompt})
+    del history[:-MAX_HISTORY]
+    payload = {
+        "model": OPENAI_MODEL,
+        "messages": [{"role": "system", "content": AI_SYSTEM_PROMPT}, *history],
+    }
+    headers = {"Authorization": f"Bearer {OPENAI_API_KEY}"}
+    async with aiohttp.ClientSession(headers=headers, timeout=aiohttp.ClientTimeout(total=90)) as session:
+        async with session.post("https://api.openai.com/v1/chat/completions", json=payload) as resp:
+            body = await resp.json(content_type=None)
+            if resp.status >= 400:
+                history.pop()
+                msg = (body or {}).get("error", {}).get("message", f"HTTP {resp.status}")
+                raise RuntimeError(msg)
+    answer = body["choices"][0]["message"]["content"].strip()
+    history.append({"role": "assistant", "content": answer})
+    return answer
 
 
 # ---------------------------------------------------------------------------
@@ -224,6 +288,33 @@ async def status_cmd(interaction: discord.Interaction, server: str):
     data = body.get("data", {})
     state = data.get("state", "unknown")
     await interaction.followup.send(f"📊 حالة السيرفر `{server}`: **{state}**")
+
+
+@bot.tree.command(name="ask", description="اسأل ChatGPT")
+@app_commands.describe(prompt="سؤالك")
+async def ask_cmd(interaction: discord.Interaction, prompt: str):
+    if not await guard(interaction):
+        return
+    if not OPENAI_API_KEY:
+        await interaction.response.send_message("⚠️ OPENAI_API_KEY غير مضبوط في ملف .env", ephemeral=True)
+        return
+    await interaction.response.defer()
+    try:
+        answer = await ask_openai(interaction.user.id, prompt)
+    except Exception as e:
+        await interaction.followup.send(f"❌ OpenAI: {e}"[:1900])
+        return
+    header = f"**{prompt[:150]}**\n"
+    text = answer if len(answer) <= 1800 else answer[:1800] + "…"
+    await interaction.followup.send(header + text)
+
+
+@bot.tree.command(name="clear", description="مسح ذاكرة محادثتك مع ChatGPT")
+async def clear_cmd(interaction: discord.Interaction):
+    if not await guard(interaction):
+        return
+    HISTORY.pop(interaction.user.id, None)
+    await interaction.response.send_message("🧹 تم مسح المحادثة.", ephemeral=True)
 
 
 @bot.event
