@@ -1001,6 +1001,10 @@ class PanelView(discord.ui.View):
     async def b_mod(self, interaction, button):
         await interaction.response.send_modal(AddonModal(self.server_id, "mods"))
 
+    @discord.ui.button(label="حذف السيرفر", emoji="🗑️", style=discord.ButtonStyle.danger, row=2)
+    async def b_delete(self, interaction, button):
+        await start_delete(interaction, self.server_id)
+
 
 @bot.tree.command(name="panel", description="لوحة تحكم السيرفر بالأزرار")
 @app_commands.describe(server="اختر السيرفر")
@@ -1030,6 +1034,81 @@ async def console_cmd(interaction: discord.Interaction, server: str, command: st
         await interaction.followup.send(fmt_err(e))
         return
     await interaction.followup.send(f"⌨️ `{command}`\n```\n{out}\n```"[:1950])
+
+
+# ---------------------------------------------------------------------------
+# Delete a server (irreversible): warning -> confirm button -> type the name
+# ---------------------------------------------------------------------------
+async def server_display_name(server_id) -> str:
+    name = DATA["servers"].get(str(server_id), {}).get("name")
+    if name:
+        return name
+    try:
+        return (await falix("GET", f"/servers/{server_id}")).get("data", {}).get("name") or str(server_id)
+    except FalixError:
+        return str(server_id)
+
+
+class DeleteModal(discord.ui.Modal):
+    def __init__(self, server_id, name: str):
+        super().__init__(title="تأكيد حذف السيرفر")
+        self.server_id, self.name = server_id, name
+        self.confirm = discord.ui.TextInput(label=f"اكتب اسم السيرفر للتأكيد: {name}"[:45], max_length=60)
+        self.add_item(self.confirm)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if not can_control(interaction.user.id, self.server_id):
+            await deny(interaction)
+            return
+        if self.confirm.value.strip() != self.name:
+            await interaction.response.send_message("❎ الاسم غير مطابق. لم يُحذف شيء.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        try:
+            await falix("DELETE", f"/servers/{self.server_id}", idem=True)
+        except FalixError as e:
+            await interaction.followup.send(fmt_err(e))
+            return
+        DATA["servers"].pop(str(self.server_id), None)
+        save_data()
+        await interaction.followup.send(f"🗑️ تم حذف السيرفر **{self.name}** نهائياً.")
+
+
+class ConfirmDeleteView(OwnedView):
+    def __init__(self, owner_id: int, server_id, name: str):
+        super().__init__(owner_id)
+        self.server_id, self.name = server_id, name
+
+    @discord.ui.button(label="أفهم، تابع للحذف", emoji="⚠️", style=discord.ButtonStyle.danger)
+    async def go(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(DeleteModal(self.server_id, self.name))
+
+    @discord.ui.button(label="إلغاء", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.edit_message(content="تم الإلغاء.", view=None)
+
+
+async def start_delete(interaction: discord.Interaction, server_id):
+    if not can_control(interaction.user.id, server_id):
+        await deny(interaction)
+        return
+    name = await server_display_name(server_id)
+    text = (
+        f"⚠️ **حذف السيرفر `{name}` نهائي ولا يمكن التراجع عنه.**\n"
+        "تُحذف ملفاته وعوالمه وإضافاته بالكامل. اضغط للمتابعة، وسأطلب منك كتابة اسم السيرفر."
+    )
+    view = ConfirmDeleteView(interaction.user.id, server_id, name)
+    if interaction.response.is_done():
+        await interaction.followup.send(text, view=view, ephemeral=True)
+    else:
+        await interaction.response.send_message(text, view=view, ephemeral=True)
+
+
+@bot.tree.command(name="delete-server", description="حذف سيرفر نهائياً")
+@app_commands.describe(server="اختر السيرفر")
+@app_commands.autocomplete(server=server_autocomplete)
+async def delete_server_cmd(interaction: discord.Interaction, server: str):
+    await start_delete(interaction, server)
 
 
 @bot.tree.command(name="autorestart", description="إعادة تشغيل السيرفر تلقائياً بعد كل تثبيت إضافة أو مود")
