@@ -25,7 +25,38 @@ if getattr(sys, "frozen", False):
 else:
     BASE_DIR = Path(__file__).parent
 
-load_dotenv(BASE_DIR / ".env")
+ENV_NAMES = [".env", ".env.txt", "env.txt", "env", "config.env"]
+
+
+def find_env_file():
+    for folder in (BASE_DIR, Path.cwd()):
+        for name in ENV_NAMES:
+            f = folder / name
+            if f.is_file():
+                return f
+    return None
+
+
+env_file = find_env_file()
+if env_file:
+    load_dotenv(env_file, encoding="utf-8-sig")  # utf-8-sig handles Notepad's BOM
+    print(f"Loaded settings from: {env_file}")
+else:
+    print(f"No .env file found in: {BASE_DIR}")
+
+if not (os.getenv("DISCORD_TOKEN") and os.getenv("FALIX_API_KEY") and os.getenv("ALLOWED_USER_IDS")):
+    print("\nSettings are missing. Enter them now (they will be saved to .env next to the program).")
+    token = os.getenv("DISCORD_TOKEN") or input("Discord bot token: ").strip()
+    key = os.getenv("FALIX_API_KEY") or input("Falix API key (flx_live_...): ").strip()
+    uid = os.getenv("ALLOWED_USER_IDS") or input("Your Discord user ID: ").strip()
+    try:
+        (BASE_DIR / ".env").write_text(
+            f"DISCORD_TOKEN={token}\nFALIX_API_KEY={key}\nALLOWED_USER_IDS={uid}\n", encoding="utf-8"
+        )
+        print(f"Saved to {BASE_DIR / '.env'}")
+    except OSError as e:
+        print(f"Could not save .env ({e}); using values for this run only.")
+    os.environ["DISCORD_TOKEN"], os.environ["FALIX_API_KEY"], os.environ["ALLOWED_USER_IDS"] = token, key, uid
 
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
 FALIX_API_KEY = os.getenv("FALIX_API_KEY", "").strip()
