@@ -433,6 +433,11 @@ SOFTWARE_LABELS = {
     "paperspigot": "إضافات (Paper)",
     "fabric": "مودات (Fabric)",
     "forge": "مودات (Forge)",
+    "neoforge": "مودات (NeoForge)",
+    "quilt": "مودات (Quilt)",
+    "spigot": "إضافات (Spigot)",
+    "purpur": "إضافات (Purpur)",
+    "folia": "إضافات (Folia)",
 }
 
 
@@ -655,25 +660,23 @@ class SoftwareView(OwnedView):
     def __init__(self, owner_id: int, mode: str):
         super().__init__(owner_id)
         self.mode = mode
+        rows = [
+            [("vanilla", "عادي", discord.ButtonStyle.secondary), ("paperspigot", "Paper 🧩", discord.ButtonStyle.primary),
+             ("purpur", "Purpur 🧩", discord.ButtonStyle.primary), ("spigot", "Spigot 🧩", discord.ButtonStyle.primary),
+             ("folia", "Folia 🧩", discord.ButtonStyle.primary)],
+            [("fabric", "Fabric 📦", discord.ButtonStyle.success), ("forge", "Forge 🔨", discord.ButtonStyle.success),
+             ("neoforge", "NeoForge 🔨", discord.ButtonStyle.success), ("quilt", "Quilt 📦", discord.ButtonStyle.success)],
+        ]
+        for row, items in enumerate(rows):
+            for key, label, style in items:
+                btn = discord.ui.Button(label=label, style=style, row=row)
+                btn.callback = self._make_cb(key)
+                self.add_item(btn)
 
-    async def _pick(self, interaction: discord.Interaction, software: str):
-        await interaction.response.send_modal(CreateModal("java", self.mode, software))
-
-    @discord.ui.button(label="عادي (بدون إضافات)", style=discord.ButtonStyle.secondary, row=0)
-    async def vanilla(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self._pick(interaction, "vanilla")
-
-    @discord.ui.button(label="إضافات (Paper) 🧩", style=discord.ButtonStyle.primary, row=0)
-    async def paper(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self._pick(interaction, "paperspigot")
-
-    @discord.ui.button(label="مودات (Fabric) 📦", style=discord.ButtonStyle.success, row=1)
-    async def fabric(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self._pick(interaction, "fabric")
-
-    @discord.ui.button(label="مودات (Forge) 🔨", style=discord.ButtonStyle.success, row=1)
-    async def forge(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self._pick(interaction, "forge")
+    def _make_cb(self, software: str):
+        async def cb(interaction: discord.Interaction):
+            await interaction.response.send_modal(CreateModal("java", self.mode, software))
+        return cb
 
 
 class ModeView(OwnedView):
@@ -684,7 +687,7 @@ class ModeView(OwnedView):
     async def _next(self, interaction: discord.Interaction, mode: str):
         if self.edition == "java":
             await interaction.response.edit_message(
-                content="اختر **نوع السيرفر**:\n• عادي: بدون إضافات\n• Paper: يدعم الإضافات (Plugins)\n• Fabric / Forge: يدعمان المودات (Mods)",
+                content="اختر **نوع السيرفر**:\n• عادي: بدون إضافات\n• Paper / Purpur / Spigot / Folia: للإضافات (Plugins)\n• Fabric / Forge / NeoForge / Quilt: للمودات (Mods)",
                 view=SoftwareView(self.owner_id, mode),
             )
         else:
@@ -763,13 +766,13 @@ class AddonSelect(discord.ui.Select):
                 await interaction.edit_original_response(content=f"❌ {why}"[:1900])
                 return
             deps = res.get("deps_resolved", 0)
-            await interaction.edit_original_response(
-                content=f"✅ تم تثبيت **{r.get('name')}**" + (f" (+{deps} اعتمادية)" if deps else "") + "\n🔄 جارٍ إعادة تشغيل السيرفر..."
-            )
-            await falix("POST", f"/servers/{self.server}/power", json={"signal": "restart"})
-            await interaction.edit_original_response(
-                content=f"✅ تم تثبيت **{r.get('name')}** وأُعيد تشغيل السيرفر. انتظر دقيقة حتى يعمل."
-            )
+            done = f"✅ تم تثبيت **{r.get('name')}**" + (f" (+{deps} اعتمادية)" if deps else "")
+            if meta.get("autorestart", True):
+                await interaction.edit_original_response(content=done + "\n🔄 جارٍ إعادة تشغيل السيرفر...")
+                await falix("POST", f"/servers/{self.server}/power", json={"signal": "restart"})
+                await interaction.edit_original_response(content=done + "\nوأُعيد تشغيل السيرفر. انتظر دقيقة حتى يعمل.")
+            else:
+                await interaction.edit_original_response(content=done + "\nأعد تشغيل السيرفر بنفسك ليعمل (التشغيل التلقائي متوقف).")
         except FalixError as e:
             await interaction.edit_original_response(content=fmt_err(e))
 
@@ -841,6 +844,7 @@ async def panel_embed(server_id) -> discord.Embed:
         e.add_field(name="النوع", value=f"{kind} • {'أصلي' if info.get('mode') == 'premium' else 'Cracked'}", inline=True)
     if info.get("software"):
         e.add_field(name="البرنامج", value=f"{SOFTWARE_LABELS.get(info['software'], info['software'])} {info.get('version') or ''}".strip(), inline=True)
+    e.add_field(name="ريستارت بعد التثبيت", value="نعم ✅" if info.get("autorestart", True) else "لا", inline=True)
     e.add_field(name="مراقبة تلقائية", value="مفعّلة ✅" if info.get("keepalive") else "متوقفة", inline=True)
     e.set_footer(text=f"ID: {server_id}")
     return e
@@ -990,6 +994,21 @@ async def console_cmd(interaction: discord.Interaction, server: str, command: st
         await interaction.followup.send(fmt_err(e))
         return
     await interaction.followup.send(f"⌨️ `{command}`\n```\n{out}\n```"[:1950])
+
+
+@bot.tree.command(name="autorestart", description="إعادة تشغيل السيرفر تلقائياً بعد كل تثبيت إضافة أو مود")
+@app_commands.describe(server="اختر السيرفر", enabled="تفعيل أو إيقاف")
+@app_commands.autocomplete(server=server_autocomplete)
+async def autorestart_cmd(interaction: discord.Interaction, server: str, enabled: bool):
+    if not can_control(interaction.user.id, server):
+        await deny(interaction)
+        return
+    info = DATA["servers"].setdefault(str(server), {"owner": interaction.user.id})
+    info["autorestart"] = enabled
+    save_data()
+    await interaction.response.send_message(
+        "✅ سيُعاد تشغيل السيرفر بعد كل تثبيت." if enabled else "⏹️ لن يُعاد تشغيل السيرفر تلقائياً بعد التثبيت.", ephemeral=True
+    )
 
 
 # ---------------------------------------------------------------------------
