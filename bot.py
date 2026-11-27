@@ -53,9 +53,11 @@ if not (os.getenv("DISCORD_TOKEN") and os.getenv("FALIX_API_KEY") and os.getenv(
     key = os.getenv("FALIX_API_KEY") or input("Falix API key (flx_live_...): ").strip()
     uid = os.getenv("ALLOWED_USER_IDS") or input("Your Discord user ID: ").strip()
     try:
-        (BASE_DIR / ".env").write_text(
-            f"DISCORD_TOKEN={token}\nFALIX_API_KEY={key}\nALLOWED_USER_IDS={uid}\n", encoding="utf-8"
-        )
+        lines = f"DISCORD_TOKEN={token}\nFALIX_API_KEY={key}\nALLOWED_USER_IDS={uid}\n"
+        for extra in ("OPENAI_API_KEY", "OPENAI_MODEL", "AUTOSTART"):
+            if os.getenv(extra):
+                lines += f"{extra}={os.getenv(extra)}\n"
+        (BASE_DIR / ".env").write_text(lines, encoding="utf-8")
         print(f"Saved to {BASE_DIR / '.env'}")
     except OSError as e:
         print(f"Could not save .env ({e}); using values for this run only.")
