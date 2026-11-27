@@ -7,12 +7,20 @@ Secrets are read from environment variables or a .env file next to the program:
     DISCORD_TOKEN       - your Discord bot token
     FALIX_API_KEY       - your FalixNodes API key (flx_live_...)
     ALLOWED_USER_IDS    - comma separated Discord user IDs allowed to use the bot
+    MAX_SERVERS_PER_USER / ALLOW_PUBLIC_CREATE - limits for /create-server (default 1 / on)
     OPENAI_API_KEY      - (optional) OpenAI key for /ask; OPENAI_MODEL defaults to gpt-4o-mini
     AUTOSTART           - (optional) set to 0 to disable start-with-Windows
 """
 
+import asyncio
+import json
 import os
+import random
+import re
+import string
 import sys
+import time
+import uuid
 from pathlib import Path
 
 import aiohttp
@@ -69,6 +77,8 @@ ALLOWED_USER_IDS = {
     int(x) for x in os.getenv("ALLOWED_USER_IDS", "").replace(" ", "").split(",") if x.isdigit()
 }
 API_BASE = "https://client.falixnodes.net/api/v2"
+MAX_SERVERS_PER_USER = int(os.getenv("MAX_SERVERS_PER_USER", "1") or 1)
+ALLOW_PUBLIC_CREATE = os.getenv("ALLOW_PUBLIC_CREATE", "1") != "0"
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
 OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip()
 AI_SYSTEM_PROMPT = os.getenv(
@@ -147,12 +157,17 @@ async def ask_openai(user_id: int, prompt: str) -> str:
 # Falix API client
 # ---------------------------------------------------------------------------
 class FalixError(Exception):
-    pass
+    def __init__(self, message, code="error", action_url=None):
+        super().__init__(message)
+        self.code = code
+        self.action_url = action_url
 
 
-async def falix(method: str, path: str, **kwargs):
+async def falix(method: str, path: str, *, idem: bool = False, **kwargs):
     headers = {"Authorization": f"Bearer {FALIX_API_KEY}"}
-    async with aiohttp.ClientSession(headers=headers) as session:
+    if idem:
+        headers["Idempotency-Key"] = uuid.uuid4().hex
+    async with aiohttp.ClientSession(headers=headers, timeout=aiohttp.ClientTimeout(total=60)) as session:
         async with session.request(method, f"{API_BASE}{path}", **kwargs) as resp:
             try:
                 body = await resp.json(content_type=None)
@@ -161,11 +176,18 @@ async def falix(method: str, path: str, **kwargs):
             if resp.status >= 400:
                 err = (body or {}).get("error", {}) if isinstance(body, dict) else {}
                 msg = err.get("message") or f"HTTP {resp.status}"
-                extra = ""
-                if err.get("action_url"):
-                    extra = f"\nافتح هذا الرابط للتحقق ثم أعد المحاولة خلال 5 دقائق:\n{err['action_url']}"
-                raise FalixError(f"{err.get('code', 'error')}: {msg}{extra}")
+                fields = err.get("errors")
+                if fields:
+                    msg += " (" + ", ".join(f"{f.get('field')}: {f.get('message')}" for f in fields) + ")"
+                raise FalixError(f"{err.get('code', 'error')}: {msg}", err.get("code", "error"), err.get("action_url"))
             return body
+
+
+def fmt_err(e: FalixError) -> str:
+    text = f"❌ {e}"
+    if e.action_url:
+        text += f"\nافتح هذا الرابط للتحقق ثم أعد المحاولة خلال 5 دقائق:\n{e.action_url}"
+    return text[:1900]
 
 
 def server_id_of(s: dict):
@@ -175,6 +197,48 @@ def server_id_of(s: dict):
 async def list_servers():
     body = await falix("GET", "/servers", params={"limit": 100})
     return body.get("data", [])
+
+
+# ---------------------------------------------------------------------------
+# Ownership (who created which server) - saved in servers.json next to the exe
+# ---------------------------------------------------------------------------
+DATA_FILE = BASE_DIR / "servers.json"
+
+
+def load_data() -> dict:
+    try:
+        d = json.loads(DATA_FILE.read_text(encoding="utf-8"))
+        d.setdefault("servers", {})
+        return d
+    except Exception:
+        return {"servers": {}}
+
+
+def save_data():
+    try:
+        DATA_FILE.write_text(json.dumps(DATA, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError as e:
+        print(f"Could not save {DATA_FILE}: {e}")
+
+
+DATA = load_data()
+
+
+def is_admin(uid: int) -> bool:
+    return uid in ALLOWED_USER_IDS
+
+
+def owns(uid: int, sid) -> bool:
+    return DATA["servers"].get(str(sid), {}).get("owner") == uid
+
+
+def can_control(uid: int, sid) -> bool:
+    return is_admin(uid) or owns(uid, sid)
+
+
+async def accessible_servers(uid: int):
+    servers = await list_servers()
+    return servers if is_admin(uid) else [s for s in servers if owns(uid, server_id_of(s))]
 
 
 # ---------------------------------------------------------------------------
@@ -190,17 +254,18 @@ class Bot(discord.Client):
 
 
 bot = Bot()
+TASKS: set = set()  # keeps background tasks alive
 
 
-def allowed(interaction: discord.Interaction) -> bool:
-    return interaction.user.id in ALLOWED_USER_IDS
+def spawn(coro):
+    t = asyncio.create_task(coro)
+    TASKS.add(t)
+    t.add_done_callback(TASKS.discard)
 
 
 async def server_autocomplete(interaction: discord.Interaction, current: str):
-    if not allowed(interaction):
-        return []
     try:
-        servers = await list_servers()
+        servers = await accessible_servers(interaction.user.id)
     except Exception:
         return []
     out = []
@@ -211,38 +276,37 @@ async def server_autocomplete(interaction: discord.Interaction, current: str):
     return out[:25]
 
 
-async def guard(interaction: discord.Interaction) -> bool:
-    if not allowed(interaction):
-        await interaction.response.send_message("⛔ ليس لديك صلاحية استخدام هذا البوت.", ephemeral=True)
-        return False
-    return True
+async def deny(interaction: discord.Interaction, text: str = "⛔ ليس لديك صلاحية على هذا السيرفر."):
+    if interaction.response.is_done():
+        await interaction.followup.send(text, ephemeral=True)
+    else:
+        await interaction.response.send_message(text, ephemeral=True)
 
 
-@bot.tree.command(name="servers", description="عرض سيرفراتك في FalixNodes")
+@bot.tree.command(name="servers", description="عرض سيرفراتك")
 async def servers_cmd(interaction: discord.Interaction):
-    if not await guard(interaction):
-        return
     await interaction.response.defer(ephemeral=True)
     try:
-        servers = await list_servers()
+        servers = await accessible_servers(interaction.user.id)
     except FalixError as e:
-        await interaction.followup.send(f"❌ {e}")
+        await interaction.followup.send(fmt_err(e))
         return
     if not servers:
-        await interaction.followup.send("لا توجد سيرفرات.")
+        await interaction.followup.send("لا توجد سيرفرات. أنشئ واحداً بأمر /create-server")
         return
     lines = [f"• **{s.get('name', '?')}** — `{server_id_of(s)}`" for s in servers]
     await interaction.followup.send("\n".join(lines)[:1900])
 
 
 async def power(interaction: discord.Interaction, server: str, signal: str, emoji: str):
-    if not await guard(interaction):
+    if not can_control(interaction.user.id, server):
+        await deny(interaction)
         return
     await interaction.response.defer(ephemeral=True)
     try:
         await falix("POST", f"/servers/{server}/power", json={"signal": signal})
     except FalixError as e:
-        await interaction.followup.send(f"❌ {e}")
+        await interaction.followup.send(fmt_err(e))
         return
     await interaction.followup.send(f"{emoji} تم إرسال أمر **{signal}** للسيرفر `{server}`.")
 
@@ -279,23 +343,347 @@ async def kill_cmd(interaction: discord.Interaction, server: str):
 @app_commands.describe(server="اختر السيرفر")
 @app_commands.autocomplete(server=server_autocomplete)
 async def status_cmd(interaction: discord.Interaction, server: str):
-    if not await guard(interaction):
+    if not can_control(interaction.user.id, server):
+        await deny(interaction)
         return
     await interaction.response.defer(ephemeral=True)
     try:
         body = await falix("GET", f"/servers/{server}/status")
     except FalixError as e:
-        await interaction.followup.send(f"❌ {e}")
+        await interaction.followup.send(fmt_err(e))
         return
-    data = body.get("data", {})
-    state = data.get("state", "unknown")
+    state = body.get("data", {}).get("state", "unknown")
     await interaction.followup.send(f"📊 حالة السيرفر `{server}`: **{state}**")
 
 
+# ---------------------------------------------------------------------------
+# /create-server : edition -> premium/cracked -> name + username -> build
+# ---------------------------------------------------------------------------
+JAVA_NAME = re.compile(r"^[A-Za-z0-9_]{3,16}$")
+BEDROCK_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ]{0,14}$")
+
+
+def make_subdomain(name: str) -> str:
+    base = re.sub(r"[^a-z0-9]", "", name.lower())[:18] or "mc"
+    return (base + "".join(random.choices(string.ascii_lowercase + string.digits, k=5)))[:30]
+
+
+async def wait_state(server_id, wanted=("running",), timeout=300) -> bool:
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            st = (await falix("GET", f"/servers/{server_id}/status")).get("data", {}).get("state")
+            if st in wanted:
+                return True
+        except FalixError:
+            pass
+        await asyncio.sleep(6)
+    return False
+
+
+async def wait_ready(server_id, timeout=240) -> bool:
+    """Wait until the console log says the game server finished loading."""
+    markers = ("Done (", "Done!", "Server started", "For help, type")
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            body = await falix("GET", f"/servers/{server_id}/console/log", params={"lines": 40})
+            lines = (body.get("data") or {}).get("lines") or []
+            if any(m in str(line) for line in lines for m in markers):
+                return True
+        except FalixError:
+            pass
+        await asyncio.sleep(8)
+    return False
+
+
+async def power_with_retry(server_id, signal, say, timeout=420):
+    """Free-plan starts may need a quick verification: show the link and keep retrying."""
+    end = time.time() + timeout
+    warned = False
+    while time.time() < end:
+        try:
+            await falix("POST", f"/servers/{server_id}/power", json={"signal": signal})
+            return
+        except FalixError as e:
+            if e.code in ("verification_required", "approval_required", "approval_pending") and e.action_url:
+                if not warned:
+                    await say(f"🔐 يطلب Falix تحققاً سريعاً. افتح الرابط وأكمله (وسأعيد المحاولة تلقائياً):\n{e.action_url}")
+                    warned = True
+            elif e.code not in ("conflict", "server_installing", "node_busy", "rate_limit_exceeded", "upstream_error", "service_unavailable"):
+                raise
+        await asyncio.sleep(15)
+    raise FalixError("انتهت مهلة تشغيل السيرفر", "timeout")
+
+
+async def console(server_id, command: str):
+    await falix("POST", f"/servers/{server_id}/commands", json={"command": command})
+
+
+async def create_flow(interaction: discord.Interaction, edition: str, mode: str, name: str, player: str):
+    uid = interaction.user.id
+
+    async def say(text: str):
+        try:
+            await interaction.edit_original_response(content=text[:1900])
+        except Exception:
+            pass
+
+    try:
+        owned = [k for k, v in DATA["servers"].items() if v.get("owner") == uid]
+        if not is_admin(uid) and len(owned) >= MAX_SERVERS_PER_USER:
+            await say(f"⛔ وصلت للحد الأقصى ({MAX_SERVERS_PER_USER}) من السيرفرات.")
+            return
+        subdomain = make_subdomain(name)
+        await say("⏳ جارٍ إنشاء السيرفر...")
+        created = await falix(
+            "POST",
+            "/servers",
+            idem=True,
+            json={
+                "name": name,
+                "subdomain": subdomain,
+                "application": {"slug": "minecraft-java" if edition == "java" else "minecraft-bedrock"},
+                "plan": {"type": "free"},
+                "eula_accepted": True,
+                "visibility": "private",
+            },
+        )
+        job_id = created["data"]["job_id"]
+        server_id, address, last = None, subdomain, ""
+        end = time.time() + 720
+        while time.time() < end:
+            await asyncio.sleep(6)
+            job = (await falix("GET", f"/account/servers/create-jobs/{job_id}"))["data"]
+            status = job.get("status")
+            if status != last:
+                await say(f"⏳ إنشاء السيرفر... الحالة: **{status}**")
+                last = status
+            if status == "failed":
+                await say(f"❌ فشل إنشاء السيرفر: {job.get('error') or 'سبب غير معروف'}")
+                return
+            if status == "ready":
+                server_id = (job.get("server") or {}).get("id")
+                address = job.get("subdomain") or subdomain
+                break
+        if not server_id:
+            await say("⌛ استغرق الإنشاء وقتاً طويلاً. افحص /servers بعد قليل.")
+            return
+
+        DATA["servers"][str(server_id)] = {
+            "owner": uid, "name": name, "edition": edition, "mode": mode, "player": player, "address": address,
+        }
+        save_data()
+
+        await say("✅ تم إنشاء السيرفر. جارٍ تشغيله لأول مرة (قد يأخذ دقائق)...")
+        await power_with_retry(server_id, "start", say)
+        await wait_state(server_id)
+        await say("⏳ السيرفر يعمل، ننتظر اكتمال التحميل...")
+        await wait_ready(server_id)
+
+        if mode == "cracked":
+            await say("⚙️ ضبط وضع Cracked وإعادة التشغيل...")
+            await falix("PUT", f"/servers/{server_id}/properties", json={"properties": {"online-mode": "false"}})
+            await power_with_retry(server_id, "restart", say)
+            await asyncio.sleep(10)
+            await wait_state(server_id)
+            await wait_ready(server_id)
+
+        await say("👤 تسجيلك في قائمة اللاعبين وإعطاؤك الأونر...")
+        if edition == "java":
+            cmds = ["whitelist on", f"whitelist add {player}", f"op {player}"]
+        else:
+            cmds = ["allowlist on", f'allowlist add "{player}"']
+        failed = []
+        for c in cmds:
+            try:
+                await console(server_id, c)
+            except FalixError:
+                failed.append(c)
+            await asyncio.sleep(2)
+
+        kind = "Java 💻" if edition == "java" else "Bedrock 📱"
+        text = (
+            f"🎉 **سيرفرك جاهز!**\n"
+            f"• الاسم: **{name}** (`{server_id}`)\n• النوع: {kind} — {'أصلي (Premium)' if mode == 'premium' else 'Cracked'}\n"
+            f"• اللاعب: `{player}`\n• العنوان: `{address}`\n"
+            f"أنت الآن مالك السيرفر في البوت: تحكم به بـ /start /stop /restart /status، وأضف `/plugins` و`/mods`."
+        )
+        if edition == "bedrock":
+            text += "\n⚠️ في Bedrock تُسجَّل في قائمة السماح فقط. صلاحية الأونر تحتاج دخولك اللعبة أولاً. راجع المنفذ (Port) في لوحة Falix."
+        if failed:
+            text += "\n⚠️ تعذّر تنفيذ: " + ", ".join(f"`{c}`" for c in failed) + " (نفّذها من الكونسول)."
+        await say(text)
+    except FalixError as e:
+        await say(fmt_err(e))
+    except Exception as e:  # noqa: BLE001
+        await say(f"❌ خطأ غير متوقع: {e}")
+
+
+class CreateModal(discord.ui.Modal):
+    def __init__(self, edition: str, mode: str):
+        super().__init__(title="إنشاء سيرفر ماين كرافت")
+        self.edition, self.mode = edition, mode
+        self.server_name = discord.ui.TextInput(label="اسم السيرفر (3-24 حرف)", min_length=3, max_length=24)
+        if edition == "java":
+            label = "اسم حساب ماين كرافت (مايكروسوت)" if mode == "premium" else "اسمك في اللعبة (أي اسم)"
+        else:
+            label = "Gamertag (حساب Xbox)" if mode == "premium" else "اسمك في اللعبة (أي اسم)"
+        self.username = discord.ui.TextInput(label=label, min_length=1, max_length=16)
+        self.add_item(self.server_name)
+        self.add_item(self.username)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        name = re.sub(r"[^\w \-]", "", self.server_name.value, flags=re.UNICODE).strip()
+        player = self.username.value.strip()
+        pattern = JAVA_NAME if self.edition == "java" else BEDROCK_NAME
+        if len(name) < 3:
+            await interaction.response.send_message("⚠️ اسم السيرفر غير صالح.", ephemeral=True)
+            return
+        if not pattern.fullmatch(player):
+            hint = "حروف إنجليزية وأرقام و _ فقط (3-16)" if self.edition == "java" else "حروف إنجليزية وأرقام ومسافات (حتى 15)"
+            await interaction.response.send_message(f"⚠️ اسم اللاعب غير صالح: {hint}", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        spawn(create_flow(interaction, self.edition, self.mode, name, player))
+
+
+class OwnedView(discord.ui.View):
+    def __init__(self, owner_id: int):
+        super().__init__(timeout=300)
+        self.owner_id = owner_id
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return interaction.user.id == self.owner_id
+
+
+class ModeView(OwnedView):
+    def __init__(self, owner_id: int, edition: str):
+        super().__init__(owner_id)
+        self.edition = edition
+
+    @discord.ui.button(label="أصلي (Premium) ✅", style=discord.ButtonStyle.success)
+    async def premium(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(CreateModal(self.edition, "premium"))
+
+    @discord.ui.button(label="مكرك (Cracked) 🏴‍☠️", style=discord.ButtonStyle.secondary)
+    async def cracked(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(CreateModal(self.edition, "cracked"))
+
+
+class EditionView(OwnedView):
+    @discord.ui.button(label="كمبيوتر (Java) 💻", style=discord.ButtonStyle.primary)
+    async def java(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.edit_message(
+            content="هل حسابك **أصلي** (مايكروسوت) أم **مكرك**؟", view=ModeView(self.owner_id, "java")
+        )
+
+    @discord.ui.button(label="جوال (Bedrock) 📱", style=discord.ButtonStyle.primary)
+    async def bedrock(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.edit_message(
+            content="هل حسابك **أصلي** (Xbox/مايكروسوت) أم **مكرك**؟", view=ModeView(self.owner_id, "bedrock")
+        )
+
+
+@bot.tree.command(name="create-server", description="إنشاء سيرفر ماين كرافت جديد")
+async def create_server_cmd(interaction: discord.Interaction):
+    uid = interaction.user.id
+    if not is_admin(uid) and not ALLOW_PUBLIC_CREATE:
+        await deny(interaction, "⛔ إنشاء السيرفرات غير متاح لك.")
+        return
+    await interaction.response.send_message(
+        "هل تلعب من **كمبيوتر (Java)** أم **جوال (Bedrock)**؟", view=EditionView(uid), ephemeral=True
+    )
+
+
+# ---------------------------------------------------------------------------
+# /plugins and /mods : search -> pick -> install -> restart
+# ---------------------------------------------------------------------------
+class AddonSelect(discord.ui.Select):
+    def __init__(self, results: list, server: str, owner_id: int):
+        self.results, self.server, self.owner_id = results, server, owner_id
+        options = [
+            discord.SelectOption(
+                label=r.get("name", "?")[:100],
+                description=f"{r.get('author', '?')} • {r.get('downloads', 0):,} تنزيل"[:100],
+                value=str(i),
+            )
+            for i, r in enumerate(results[:9])
+        ]
+        super().__init__(placeholder="اختر ما تريد تثبيته", options=options)
+
+    async def callback(self, interaction: discord.Interaction):
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("⛔ ليس لك.", ephemeral=True)
+            return
+        r = self.results[int(self.values[0])]
+        await interaction.response.edit_message(content=f"⏳ جارٍ تثبيت **{r.get('name')}**...", view=None)
+        try:
+            payload = {"source": r["source"], "project_id": r["id"]}
+            if r.get("project_type") in ("mod", "plugin", "datapack"):
+                payload["kind"] = r["project_type"]
+            res = (await falix("POST", f"/servers/{self.server}/addons/install", json=payload, idem=True)).get("data", {})
+            if not res.get("success"):
+                why = res.get("message") or res.get("mode") or "فشل التثبيت"
+                if res.get("mode") == "no-version":
+                    why += "\nلا توجد نسخة متوافقة مع برنامج السيرفر (المودات تحتاج Fabric/Forge، والإضافات تحتاج Paper/Spigot)."
+                await interaction.edit_original_response(content=f"❌ {why}"[:1900])
+                return
+            deps = res.get("deps_resolved", 0)
+            await interaction.edit_original_response(
+                content=f"✅ تم تثبيت **{r.get('name')}**" + (f" (+{deps} اعتمادية)" if deps else "") + "\n🔄 جارٍ إعادة تشغيل السيرفر..."
+            )
+            await falix("POST", f"/servers/{self.server}/power", json={"signal": "restart"})
+            await interaction.edit_original_response(
+                content=f"✅ تم تثبيت **{r.get('name')}** وأُعيد تشغيل السيرفر. انتظر دقيقة حتى يعمل."
+            )
+        except FalixError as e:
+            await interaction.edit_original_response(content=fmt_err(e))
+
+
+async def addon_command(interaction: discord.Interaction, server: str, name: str, kind: str):
+    if not can_control(interaction.user.id, server):
+        await deny(interaction)
+        return
+    await interaction.response.defer(ephemeral=True)
+    info = DATA["servers"].get(str(server), {})
+    search_type = "bedrock" if info.get("edition") == "bedrock" else kind
+    try:
+        body = await falix("GET", f"/servers/{server}/addons/search", params={"type": search_type, "query": name})
+    except FalixError as e:
+        await interaction.followup.send(fmt_err(e))
+        return
+    results = body.get("data", [])
+    if not results:
+        await interaction.followup.send(f"لم أجد نتائج لـ **{name}**.")
+        return
+    view = discord.ui.View(timeout=300)
+    view.add_item(AddonSelect(results, server, interaction.user.id))
+    await interaction.followup.send(f"نتائج البحث عن **{name}**:", view=view)
+
+
+@bot.tree.command(name="plugins", description="تثبيت إضافة (Plugin) على سيرفرك")
+@app_commands.describe(server="اختر السيرفر", name="اسم الإضافة")
+@app_commands.autocomplete(server=server_autocomplete)
+async def plugins_cmd(interaction: discord.Interaction, server: str, name: str):
+    await addon_command(interaction, server, name, "plugins")
+
+
+@bot.tree.command(name="mods", description="تثبيت مود (Mod) على سيرفرك")
+@app_commands.describe(server="اختر السيرفر", name="اسم المود")
+@app_commands.autocomplete(server=server_autocomplete)
+async def mods_cmd(interaction: discord.Interaction, server: str, name: str):
+    await addon_command(interaction, server, name, "mods")
+
+
+# ---------------------------------------------------------------------------
+# ChatGPT
+# ---------------------------------------------------------------------------
 @bot.tree.command(name="ask", description="اسأل ChatGPT")
 @app_commands.describe(prompt="سؤالك")
 async def ask_cmd(interaction: discord.Interaction, prompt: str):
-    if not await guard(interaction):
+    if not is_admin(interaction.user.id):
+        await deny(interaction, "⛔ هذا الأمر للمشرفين فقط.")
         return
     if not OPENAI_API_KEY:
         await interaction.response.send_message("⚠️ OPENAI_API_KEY غير مضبوط في ملف .env", ephemeral=True)
@@ -313,8 +701,6 @@ async def ask_cmd(interaction: discord.Interaction, prompt: str):
 
 @bot.tree.command(name="clear", description="مسح ذاكرة محادثتك مع ChatGPT")
 async def clear_cmd(interaction: discord.Interaction):
-    if not await guard(interaction):
-        return
     HISTORY.pop(interaction.user.id, None)
     await interaction.response.send_message("🧹 تم مسح المحادثة.", ephemeral=True)
 
