@@ -251,6 +251,7 @@ class Bot(discord.Client):
 
     async def setup_hook(self):
         await self.tree.sync()
+        spawn(watchdog())
 
 
 bot = Bot()
@@ -308,7 +309,13 @@ async def power(interaction: discord.Interaction, server: str, signal: str, emoj
     except FalixError as e:
         await interaction.followup.send(fmt_err(e))
         return
-    await interaction.followup.send(f"{emoji} تم إرسال أمر **{signal}** للسيرفر `{server}`.")
+    note = ""
+    info = DATA["servers"].get(str(server))
+    if signal in ("stop", "kill") and info and info.get("keepalive"):
+        info["keepalive"] = False
+        save_data()
+        note = "\n(أُوقفت المراقبة التلقائية حتى لا يعيد البوت تشغيله. فعّلها بـ /keepalive)"
+    await interaction.followup.send(f"{emoji} تم إرسال أمر **{signal}** للسيرفر `{server}`.{note}")
 
 
 @bot.tree.command(name="start", description="تشغيل سيرفر")
@@ -514,6 +521,10 @@ async def create_flow(interaction: discord.Interaction, edition: str, mode: str,
         if failed:
             text += "\n⚠️ تعذّر تنفيذ: " + ", ".join(f"`{c}`" for c in failed) + " (نفّذها من الكونسول)."
         await say(text)
+        try:
+            await interaction.followup.send(embed=await panel_embed(server_id), view=PanelView(server_id), ephemeral=True)
+        except Exception:
+            pass
     except FalixError as e:
         await say(fmt_err(e))
     except Exception as e:  # noqa: BLE001
@@ -674,6 +685,233 @@ async def plugins_cmd(interaction: discord.Interaction, server: str, name: str):
 @app_commands.autocomplete(server=server_autocomplete)
 async def mods_cmd(interaction: discord.Interaction, server: str, name: str):
     await addon_command(interaction, server, name, "mods")
+
+
+# ---------------------------------------------------------------------------
+# Control panel (/panel): buttons to control and touch the server
+# ---------------------------------------------------------------------------
+STATE_COLORS = {"running": 0x2ECC71, "starting": 0xF1C40F, "stopping": 0xE67E22, "offline": 0xE74C3C}
+
+
+async def tail_log(server_id, lines=25) -> str:
+    body = await falix("GET", f"/servers/{server_id}/console/log", params={"lines": lines})
+    rows = (body.get("data") or {}).get("lines") or []
+    text = "\n".join(str(r) for r in rows).strip() or "(السجل فارغ)"
+    return text[-1700:]
+
+
+async def panel_embed(server_id) -> discord.Embed:
+    info = DATA["servers"].get(str(server_id), {})
+    state, extra = "unknown", ""
+    try:
+        st = (await falix("GET", f"/servers/{server_id}/status")).get("data", {})
+        state = st.get("state", "unknown")
+        if st.get("lifecycle_status"):
+            extra = f"\nالمرحلة: {st['lifecycle_status']}"
+    except FalixError as e:
+        extra = f"\n⚠️ {e}"
+    e = discord.Embed(title=f"🎛️ {info.get('name') or server_id}", color=STATE_COLORS.get(state, 0x95A5A6))
+    e.add_field(name="الحالة", value=f"**{state}**{extra}", inline=True)
+    if info.get("address"):
+        e.add_field(name="العنوان", value=f"`{info['address']}`", inline=True)
+    if info.get("edition"):
+        kind = "Java" if info["edition"] == "java" else "Bedrock"
+        e.add_field(name="النوع", value=f"{kind} • {'أصلي' if info.get('mode') == 'premium' else 'Cracked'}", inline=True)
+    e.add_field(name="مراقبة تلقائية", value="مفعّلة ✅" if info.get("keepalive") else "متوقفة", inline=True)
+    e.set_footer(text=f"ID: {server_id}")
+    return e
+
+
+class ConsoleModal(discord.ui.Modal):
+    def __init__(self, server_id):
+        super().__init__(title="أمر كونسول")
+        self.server_id = server_id
+        self.cmd = discord.ui.TextInput(label="الأمر (بدون /)", max_length=200)
+        self.add_item(self.cmd)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if not can_control(interaction.user.id, self.server_id):
+            await deny(interaction)
+            return
+        await interaction.response.defer(ephemeral=True)
+        command = self.cmd.value.strip().lstrip("/")
+        try:
+            await console(self.server_id, command)
+            await asyncio.sleep(3)
+            out = await tail_log(self.server_id, 12)
+        except FalixError as e:
+            await interaction.followup.send(fmt_err(e))
+            return
+        await interaction.followup.send(f"⌨️ `{command}`\n```\n{out}\n```"[:1950], ephemeral=True)
+
+
+class AddonModal(discord.ui.Modal):
+    def __init__(self, server_id, kind):
+        super().__init__(title="بحث عن إضافة" if kind == "plugins" else "بحث عن مود")
+        self.server_id, self.kind = server_id, kind
+        self.q = discord.ui.TextInput(label="الاسم", max_length=60)
+        self.add_item(self.q)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await addon_command(interaction, str(self.server_id), self.q.value.strip(), self.kind)
+
+
+class PanelView(discord.ui.View):
+    def __init__(self, server_id):
+        super().__init__(timeout=900)
+        self.server_id = server_id
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if can_control(interaction.user.id, self.server_id):
+            return True
+        await deny(interaction)
+        return False
+
+    async def _power(self, interaction: discord.Interaction, signal: str):
+        await interaction.response.defer()
+        try:
+            await falix("POST", f"/servers/{self.server_id}/power", json={"signal": signal})
+        except FalixError as e:
+            await interaction.followup.send(fmt_err(e), ephemeral=True)
+            return
+        info = DATA["servers"].get(str(self.server_id))
+        if signal in ("stop", "kill") and info and info.get("keepalive"):
+            info["keepalive"] = False
+            save_data()
+        await asyncio.sleep(2)
+        await interaction.edit_original_response(embed=await panel_embed(self.server_id), view=self)
+
+    @discord.ui.button(label="تشغيل", emoji="🟢", style=discord.ButtonStyle.success, row=0)
+    async def b_start(self, interaction, button):
+        await self._power(interaction, "start")
+
+    @discord.ui.button(label="إيقاف", emoji="🔴", style=discord.ButtonStyle.danger, row=0)
+    async def b_stop(self, interaction, button):
+        await self._power(interaction, "stop")
+
+    @discord.ui.button(label="إعادة", emoji="🔄", style=discord.ButtonStyle.primary, row=0)
+    async def b_restart(self, interaction, button):
+        await self._power(interaction, "restart")
+
+    @discord.ui.button(label="قتل", emoji="💀", style=discord.ButtonStyle.secondary, row=0)
+    async def b_kill(self, interaction, button):
+        await self._power(interaction, "kill")
+
+    @discord.ui.button(label="تحديث", emoji="🔃", style=discord.ButtonStyle.secondary, row=0)
+    async def b_refresh(self, interaction, button):
+        await interaction.response.defer()
+        await interaction.edit_original_response(embed=await panel_embed(self.server_id), view=self)
+
+    @discord.ui.button(label="السجل", emoji="📜", style=discord.ButtonStyle.secondary, row=1)
+    async def b_log(self, interaction, button):
+        await interaction.response.defer(ephemeral=True)
+        try:
+            out = await tail_log(self.server_id)
+        except FalixError as e:
+            await interaction.followup.send(fmt_err(e), ephemeral=True)
+            return
+        await interaction.followup.send(f"```\n{out}\n```"[:1950], ephemeral=True)
+
+    @discord.ui.button(label="اللاعبون", emoji="👥", style=discord.ButtonStyle.secondary, row=1)
+    async def b_players(self, interaction, button):
+        await interaction.response.defer(ephemeral=True)
+        try:
+            data = (await falix("GET", f"/servers/{self.server_id}/players/online")).get("data", [])
+        except FalixError as e:
+            await interaction.followup.send(fmt_err(e), ephemeral=True)
+            return
+        if isinstance(data, dict):
+            data = data.get("players") or data.get("online") or []
+        names = [str(p.get("name") or p.get("username") or p) if isinstance(p, dict) else str(p) for p in data]
+        await interaction.followup.send(("👥 المتصلون: " + ", ".join(names)) if names else "لا يوجد لاعبون متصلون.", ephemeral=True)
+
+    @discord.ui.button(label="كونسول", emoji="⌨️", style=discord.ButtonStyle.secondary, row=1)
+    async def b_console(self, interaction, button):
+        await interaction.response.send_modal(ConsoleModal(self.server_id))
+
+    @discord.ui.button(label="إضافة", emoji="🧩", style=discord.ButtonStyle.secondary, row=1)
+    async def b_plugin(self, interaction, button):
+        await interaction.response.send_modal(AddonModal(self.server_id, "plugins"))
+
+    @discord.ui.button(label="مود", emoji="📦", style=discord.ButtonStyle.secondary, row=1)
+    async def b_mod(self, interaction, button):
+        await interaction.response.send_modal(AddonModal(self.server_id, "mods"))
+
+
+@bot.tree.command(name="panel", description="لوحة تحكم السيرفر بالأزرار")
+@app_commands.describe(server="اختر السيرفر")
+@app_commands.autocomplete(server=server_autocomplete)
+async def panel_cmd(interaction: discord.Interaction, server: str):
+    if not can_control(interaction.user.id, server):
+        await deny(interaction)
+        return
+    await interaction.response.defer(ephemeral=True)
+    await interaction.followup.send(embed=await panel_embed(server), view=PanelView(server), ephemeral=True)
+
+
+@bot.tree.command(name="console", description="إرسال أمر لكونسول السيرفر")
+@app_commands.describe(server="اختر السيرفر", command="الأمر بدون /")
+@app_commands.autocomplete(server=server_autocomplete)
+async def console_cmd(interaction: discord.Interaction, server: str, command: str):
+    if not can_control(interaction.user.id, server):
+        await deny(interaction)
+        return
+    await interaction.response.defer(ephemeral=True)
+    command = command.strip().lstrip("/")
+    try:
+        await console(server, command)
+        await asyncio.sleep(3)
+        out = await tail_log(server, 12)
+    except FalixError as e:
+        await interaction.followup.send(fmt_err(e))
+        return
+    await interaction.followup.send(f"⌨️ `{command}`\n```\n{out}\n```"[:1950])
+
+
+# ---------------------------------------------------------------------------
+# Keep-alive watchdog: restarts a stopped server (while this bot is running)
+# ---------------------------------------------------------------------------
+@bot.tree.command(name="keepalive", description="مراقبة السيرفر وإعادة تشغيله تلقائياً إذا توقف")
+@app_commands.describe(server="اختر السيرفر", enabled="تفعيل أو إيقاف")
+@app_commands.autocomplete(server=server_autocomplete)
+async def keepalive_cmd(interaction: discord.Interaction, server: str, enabled: bool):
+    if not can_control(interaction.user.id, server):
+        await deny(interaction)
+        return
+    info = DATA["servers"].setdefault(str(server), {"owner": interaction.user.id})
+    info["keepalive"] = enabled
+    save_data()
+    msg = "✅ فُعّلت المراقبة: يفحص البوت السيرفر كل دقيقتين ويشغّله إذا كان متوقفاً." if enabled else "⏹️ أُوقفت المراقبة."
+    await interaction.response.send_message(msg, ephemeral=True)
+
+
+async def watchdog():
+    await bot.wait_until_ready()
+    notified: dict = {}
+    while not bot.is_closed():
+        for sid, info in list(DATA["servers"].items()):
+            if not info.get("keepalive"):
+                continue
+            try:
+                st = (await falix("GET", f"/servers/{sid}/status")).get("data", {})
+                if st.get("state") == "offline" and not st.get("lifecycle_status"):
+                    await falix("POST", f"/servers/{sid}/power", json={"signal": "start"})
+                    print(f"[watchdog] started {sid}")
+            except FalixError as e:
+                if e.action_url and time.time() - notified.get(sid, 0) > 1800:
+                    notified[sid] = time.time()
+                    try:
+                        user = await bot.fetch_user(info.get("owner", 0))
+                        await user.send(
+                            f"🔐 سيرفر **{info.get('name', sid)}** متوقف، وFalix يطلب تحققاً قبل تشغيله. "
+                            f"أكمله من هنا وسيشغّله البوت بعدها:\n{e.action_url}"
+                        )
+                    except Exception:
+                        pass
+            except Exception as e:  # noqa: BLE001
+                print(f"[watchdog] {sid}: {e}")
+            await asyncio.sleep(1)
+        await asyncio.sleep(120)
 
 
 # ---------------------------------------------------------------------------
