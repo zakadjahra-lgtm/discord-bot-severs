@@ -13,11 +13,14 @@ Secrets are read from environment variables or a .env file next to the program:
 """
 
 import asyncio
+import hashlib
 import json
 import os
 import random
 import re
+import shutil
 import string
+import subprocess
 import sys
 import time
 import uuid
@@ -36,11 +39,20 @@ if getattr(sys, "frozen", False):
 else:
     BASE_DIR = Path(__file__).parent
 
+VERSION = "__VERSION__"  # stamped with the release tag by the GitHub build
+GITHUB_REPO = "zakadjahra-lgtm/discord-bot-severs"
+# A fixed folder that survives replacing / moving the exe: settings are never lost on update.
+CONFIG_DIR = Path(os.getenv("APPDATA") or (Path.home() / ".falixbot")) / "FalixBot"
+try:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+except OSError:
+    CONFIG_DIR = BASE_DIR
+
 ENV_NAMES = [".env", ".env.txt", "env.txt", "env", "config.env"]
 
 
 def find_env_file():
-    for folder in (BASE_DIR, Path.cwd()):
+    for folder in (BASE_DIR, Path.cwd(), CONFIG_DIR):
         for name in ENV_NAMES:
             f = folder / name
             if f.is_file():
@@ -52,6 +64,12 @@ env_file = find_env_file()
 if env_file:
     load_dotenv(env_file, encoding="utf-8-sig")  # utf-8-sig handles Notepad's BOM
     print(f"Loaded settings from: {env_file}")
+    try:  # keep a backup copy in a fixed folder so updates / moving the exe never lose settings
+        backup = CONFIG_DIR / ".env"
+        if env_file.resolve() != backup.resolve() and not backup.exists():
+            shutil.copyfile(env_file, backup)
+    except OSError:
+        pass
 else:
     print(f"No .env file found in: {BASE_DIR}")
 
@@ -65,8 +83,8 @@ if not (os.getenv("DISCORD_TOKEN") and os.getenv("FALIX_API_KEY") and os.getenv(
         for extra in ("OPENAI_API_KEY", "OPENAI_MODEL", "AUTOSTART"):
             if os.getenv(extra):
                 lines += f"{extra}={os.getenv(extra)}\n"
-        (BASE_DIR / ".env").write_text(lines, encoding="utf-8")
-        print(f"Saved to {BASE_DIR / '.env'}")
+        (CONFIG_DIR / ".env").write_text(lines, encoding="utf-8")
+        print(f"Saved to {CONFIG_DIR / '.env'}")
     except OSError as e:
         print(f"Could not save .env ({e}); using values for this run only.")
     os.environ["DISCORD_TOKEN"], os.environ["FALIX_API_KEY"], os.environ["ALLOWED_USER_IDS"] = token, key, uid
@@ -202,7 +220,12 @@ async def list_servers():
 # ---------------------------------------------------------------------------
 # Ownership (who created which server) - saved in servers.json next to the exe
 # ---------------------------------------------------------------------------
-DATA_FILE = BASE_DIR / "servers.json"
+DATA_FILE = CONFIG_DIR / "servers.json"
+try:
+    if not DATA_FILE.exists() and (BASE_DIR / "servers.json").exists():
+        shutil.copyfile(BASE_DIR / "servers.json", DATA_FILE)
+except OSError:
+    pass
 
 
 def load_data() -> dict:
@@ -252,6 +275,7 @@ class Bot(discord.Client):
     async def setup_hook(self):
         await self.tree.sync()
         spawn(watchdog())
+        spawn(update_loop())
 
 
 bot = Bot()
@@ -486,7 +510,19 @@ async def install_software(server_id, software: str, version: str, say) -> str:
     raise FalixError("انتهت مهلة تثبيت البرنامج", "timeout")
 
 
-async def create_flow(
+CREATING = 0  # running create-server flows; auto-update waits for them
+
+
+async def create_flow(*args, **kwargs):
+    global CREATING
+    CREATING += 1
+    try:
+        await _create_flow(*args, **kwargs)
+    finally:
+        CREATING -= 1
+
+
+async def _create_flow(
     interaction: discord.Interaction, edition: str, mode: str, name: str, player: str,
     software: str = "vanilla", version: str = "",
 ):
@@ -1058,6 +1094,94 @@ async def watchdog():
 
 
 # ---------------------------------------------------------------------------
+# Self-update: checks GitHub Releases, replaces the exe and restarts (settings are kept)
+# ---------------------------------------------------------------------------
+def vtuple(v: str) -> tuple:
+    return tuple(int(x) for x in re.findall(r"\d+", v))[:4]
+
+
+def can_self_update() -> bool:
+    return (
+        getattr(sys, "frozen", False) and os.name == "nt" and not VERSION.startswith("__")
+        and os.getenv("AUTO_UPDATE", "1") != "0"
+    )
+
+
+async def check_update(apply: bool = True) -> bool:
+    """Returns True if an update was applied (the process is replaced right after)."""
+    if not can_self_update():
+        return False
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "FalixBot-updater"}
+    async with aiohttp.ClientSession(headers=headers, timeout=aiohttp.ClientTimeout(total=180)) as session:
+        async with session.get(f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest") as r:
+            if r.status != 200:
+                return False
+            rel = await r.json()
+        tag = rel.get("tag_name", "")
+        if not tag or vtuple(tag) <= vtuple(VERSION):
+            return False
+        asset = next((a for a in rel.get("assets", []) if a.get("name", "").lower() == "falixbot.exe"), None)
+        if not asset:
+            return False
+        print(f"New version {tag} found (current {VERSION}). Downloading...")
+        exe = Path(sys.executable)
+        new_path = exe.with_name("FalixBot.update.exe")
+        sha = hashlib.sha256()
+        async with session.get(asset["browser_download_url"]) as dl:
+            if dl.status != 200:
+                return False
+            with open(new_path, "wb") as f:
+                async for chunk in dl.content.iter_chunked(1 << 20):
+                    f.write(chunk)
+                    sha.update(chunk)
+    digest = (asset.get("digest") or "").replace("sha256:", "")
+    with open(new_path, "rb") as f:
+        head = f.read(2)
+    if head != b"MZ" or new_path.stat().st_size < 1_000_000 or (digest and digest != sha.hexdigest()):
+        print("Update download looks corrupted; skipped.")
+        new_path.unlink(missing_ok=True)
+        return False
+    if not apply:
+        return False
+    old = exe.with_name("FalixBot.old.exe")
+    try:
+        old.unlink(missing_ok=True)
+        os.replace(exe, old)  # a running exe can be renamed on Windows
+        os.replace(new_path, exe)
+    except OSError as e:
+        print(f"Could not apply update: {e}")
+        if not exe.exists() and old.exists():
+            os.replace(old, exe)
+        return False
+    print(f"Updated to {tag}. Restarting...")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("_PYI")}
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    subprocess.Popen([str(exe)], cwd=str(exe.parent), env=env, creationflags=0x00000010 | 0x00000200, close_fds=True)
+    os._exit(0)
+
+
+async def update_loop():
+    await bot.wait_until_ready()
+    while not bot.is_closed():
+        await asyncio.sleep(1800)
+        if CREATING:
+            continue
+        try:
+            await check_update()
+        except Exception as e:  # noqa: BLE001
+            print(f"[update] {e}")
+
+
+def cleanup_old_exe():
+    try:
+        if getattr(sys, "frozen", False):
+            Path(sys.executable).with_name("FalixBot.old.exe").unlink(missing_ok=True)
+            Path(sys.executable).with_name("FalixBot.update.exe").unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+# ---------------------------------------------------------------------------
 # ChatGPT
 # ---------------------------------------------------------------------------
 @bot.tree.command(name="ask", description="اسأل ChatGPT")
@@ -1088,8 +1212,13 @@ async def clear_cmd(interaction: discord.Interaction):
 
 @bot.event
 async def on_ready():
-    print(f"Logged in as {bot.user} — bot is running.")
+    print(f"Logged in as {bot.user} — bot is running. (version {VERSION})")
 
 
 if __name__ == "__main__":
+    cleanup_old_exe()
+    try:
+        asyncio.run(check_update())  # update before logging in; restarts itself if a new version exists
+    except Exception as e:  # noqa: BLE001
+        print(f"[update] skipped: {e}")
     bot.run(DISCORD_TOKEN)
