@@ -427,7 +427,64 @@ async def console(server_id, command: str):
     await falix("POST", f"/servers/{server_id}/commands", json={"command": command})
 
 
-async def create_flow(interaction: discord.Interaction, edition: str, mode: str, name: str, player: str):
+VERSION_RE = re.compile(r"\d+\.\d+(?:\.\d+)?")
+SOFTWARE_LABELS = {
+    "vanilla": "عادي (Vanilla)",
+    "paperspigot": "إضافات (Paper)",
+    "fabric": "مودات (Fabric)",
+    "forge": "مودات (Forge)",
+}
+
+
+def collect_versions(node) -> list:
+    """Find every version-looking string (as a value or a key) in the catalogue, newest first."""
+    found = set()
+
+    def walk(x):
+        if isinstance(x, str):
+            if VERSION_RE.fullmatch(x):
+                found.add(x)
+        elif isinstance(x, list):
+            for i in x:
+                walk(i)
+        elif isinstance(x, dict):
+            for k, v in x.items():
+                walk(k)
+                walk(v)
+
+    walk(node)
+    return sorted(found, key=lambda v: tuple(int(n) for n in v.split(".")), reverse=True)
+
+
+async def install_software(server_id, software: str, version: str, say) -> str:
+    """Install Paper/Fabric/Forge (+ version) on a fresh server. Returns the installed version."""
+    if not version:
+        cat = (await falix("GET", f"/servers/{server_id}/software/versions", params={"software": software})).get("data")
+        versions = collect_versions(cat)
+        if not versions:
+            raise FalixError("لم أستطع قراءة قائمة الإصدارات من Falix. اكتب الإصدار يدوياً (مثل 1.21.4).", "no_versions")
+        version = versions[0]
+    await say(f"⏳ تثبيت **{SOFTWARE_LABELS.get(software, software)}** إصدار **{version}**...")
+    job = (await falix("POST", f"/servers/{server_id}/software/install", idem=True,
+                       json={"software": software, "version": version})).get("data", {})
+    job_id = job.get("job_id")
+    end = time.time() + 900
+    while time.time() < end:
+        await asyncio.sleep(6)
+        j = (await falix("GET", f"/servers/{server_id}/software/installations/{job_id}")).get("data", {})
+        state = j.get("state")
+        if state == "completed":
+            return version
+        if state in ("failed", "timed_out"):
+            raise FalixError(f"فشل تثبيت البرنامج: {j.get('error') or j.get('message') or state}", "software_failed")
+        await say(f"⏳ تثبيت {software} {version}: {j.get('progress', 0)}% — {j.get('message', '')}")
+    raise FalixError("انتهت مهلة تثبيت البرنامج", "timeout")
+
+
+async def create_flow(
+    interaction: discord.Interaction, edition: str, mode: str, name: str, player: str,
+    software: str = "vanilla", version: str = "",
+):
     uid = interaction.user.id
 
     async def say(text: str):
@@ -479,8 +536,22 @@ async def create_flow(interaction: discord.Interaction, edition: str, mode: str,
 
         DATA["servers"][str(server_id)] = {
             "owner": uid, "name": name, "edition": edition, "mode": mode, "player": player, "address": address,
+            "software": software if edition == "java" else "bedrock", "version": version,
         }
         save_data()
+
+        if edition == "java" and (software != "vanilla" or version):
+            try:
+                installed = await install_software(server_id, software, version, say)
+                DATA["servers"][str(server_id)]["software"] = software
+                DATA["servers"][str(server_id)]["version"] = installed
+                save_data()
+                version = installed
+            except FalixError as e:
+                await say(f"⚠️ {e}\nسأكمل بالبرنامج الافتراضي.")
+                DATA["servers"][str(server_id)]["software"] = "vanilla"
+                software = "vanilla"
+                await asyncio.sleep(4)
 
         await say("✅ تم إنشاء السيرفر. جارٍ تشغيله لأول مرة (قد يأخذ دقائق)...")
         await power_with_retry(server_id, "start", say)
@@ -513,6 +584,7 @@ async def create_flow(interaction: discord.Interaction, edition: str, mode: str,
         text = (
             f"🎉 **سيرفرك جاهز!**\n"
             f"• الاسم: **{name}** (`{server_id}`)\n• النوع: {kind} — {'أصلي (Premium)' if mode == 'premium' else 'Cracked'}\n"
+            f"• البرنامج: {SOFTWARE_LABELS.get(software, 'Bedrock')}" + (f" {version}" if version else "") + "\n"
             f"• اللاعب: `{player}`\n• العنوان: `{address}`\n"
             f"أنت الآن مالك السيرفر في البوت: تحكم به بـ /start /stop /restart /status، وأضف `/plugins` و`/mods`."
         )
@@ -532,9 +604,9 @@ async def create_flow(interaction: discord.Interaction, edition: str, mode: str,
 
 
 class CreateModal(discord.ui.Modal):
-    def __init__(self, edition: str, mode: str):
+    def __init__(self, edition: str, mode: str, software: str = "vanilla"):
         super().__init__(title="إنشاء سيرفر ماين كرافت")
-        self.edition, self.mode = edition, mode
+        self.edition, self.mode, self.software = edition, mode, software
         self.server_name = discord.ui.TextInput(label="اسم السيرفر (3-24 حرف)", min_length=3, max_length=24)
         if edition == "java":
             label = "اسم حساب ماين كرافت (مايكروسوت)" if mode == "premium" else "اسمك في اللعبة (أي اسم)"
@@ -543,6 +615,13 @@ class CreateModal(discord.ui.Modal):
         self.username = discord.ui.TextInput(label=label, min_length=1, max_length=16)
         self.add_item(self.server_name)
         self.add_item(self.username)
+        self.version = None
+        if edition == "java":
+            self.version = discord.ui.TextInput(
+                label="إصدار ماين كرافت (مثال 1.21.4)", placeholder="اتركه فارغاً لأحدث إصدار",
+                required=False, max_length=10,
+            )
+            self.add_item(self.version)
 
     async def on_submit(self, interaction: discord.Interaction):
         name = re.sub(r"[^\w \-]", "", self.server_name.value, flags=re.UNICODE).strip()
@@ -555,8 +634,12 @@ class CreateModal(discord.ui.Modal):
             hint = "حروف إنجليزية وأرقام و _ فقط (3-16)" if self.edition == "java" else "حروف إنجليزية وأرقام ومسافات (حتى 15)"
             await interaction.response.send_message(f"⚠️ اسم اللاعب غير صالح: {hint}", ephemeral=True)
             return
+        version = (self.version.value.strip() if self.version else "")
+        if version and not VERSION_RE.fullmatch(version):
+            await interaction.response.send_message("⚠️ الإصدار غير صالح. اكتب مثل 1.21.4 أو اتركه فارغاً.", ephemeral=True)
+            return
         await interaction.response.defer(ephemeral=True)
-        spawn(create_flow(interaction, self.edition, self.mode, name, player))
+        spawn(create_flow(interaction, self.edition, self.mode, name, player, self.software, version))
 
 
 class OwnedView(discord.ui.View):
@@ -568,18 +651,52 @@ class OwnedView(discord.ui.View):
         return interaction.user.id == self.owner_id
 
 
+class SoftwareView(OwnedView):
+    def __init__(self, owner_id: int, mode: str):
+        super().__init__(owner_id)
+        self.mode = mode
+
+    async def _pick(self, interaction: discord.Interaction, software: str):
+        await interaction.response.send_modal(CreateModal("java", self.mode, software))
+
+    @discord.ui.button(label="عادي (بدون إضافات)", style=discord.ButtonStyle.secondary, row=0)
+    async def vanilla(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._pick(interaction, "vanilla")
+
+    @discord.ui.button(label="إضافات (Paper) 🧩", style=discord.ButtonStyle.primary, row=0)
+    async def paper(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._pick(interaction, "paperspigot")
+
+    @discord.ui.button(label="مودات (Fabric) 📦", style=discord.ButtonStyle.success, row=1)
+    async def fabric(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._pick(interaction, "fabric")
+
+    @discord.ui.button(label="مودات (Forge) 🔨", style=discord.ButtonStyle.success, row=1)
+    async def forge(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._pick(interaction, "forge")
+
+
 class ModeView(OwnedView):
     def __init__(self, owner_id: int, edition: str):
         super().__init__(owner_id)
         self.edition = edition
 
+    async def _next(self, interaction: discord.Interaction, mode: str):
+        if self.edition == "java":
+            await interaction.response.edit_message(
+                content="اختر **نوع السيرفر**:\n• عادي: بدون إضافات\n• Paper: يدعم الإضافات (Plugins)\n• Fabric / Forge: يدعمان المودات (Mods)",
+                view=SoftwareView(self.owner_id, mode),
+            )
+        else:
+            await interaction.response.send_modal(CreateModal("bedrock", mode))
+
     @discord.ui.button(label="أصلي (Premium) ✅", style=discord.ButtonStyle.success)
     async def premium(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.send_modal(CreateModal(self.edition, "premium"))
+        await self._next(interaction, "premium")
 
     @discord.ui.button(label="مكرك (Cracked) 🏴‍☠️", style=discord.ButtonStyle.secondary)
     async def cracked(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.send_modal(CreateModal(self.edition, "cracked"))
+        await self._next(interaction, "cracked")
 
 
 class EditionView(OwnedView):
@@ -633,6 +750,11 @@ class AddonSelect(discord.ui.Select):
             payload = {"source": r["source"], "project_id": r["id"]}
             if r.get("project_type") in ("mod", "plugin", "datapack"):
                 payload["kind"] = r["project_type"]
+            meta = DATA["servers"].get(str(self.server), {})
+            if r.get("project_type") == "mod" and meta.get("software") in ("fabric", "forge", "neoforge", "quilt"):
+                payload["loader"] = meta["software"]
+            if meta.get("version"):
+                payload["mc_version"] = meta["version"]
             res = (await falix("POST", f"/servers/{self.server}/addons/install", json=payload, idem=True)).get("data", {})
             if not res.get("success"):
                 why = res.get("message") or res.get("mode") or "فشل التثبيت"
@@ -717,6 +839,8 @@ async def panel_embed(server_id) -> discord.Embed:
     if info.get("edition"):
         kind = "Java" if info["edition"] == "java" else "Bedrock"
         e.add_field(name="النوع", value=f"{kind} • {'أصلي' if info.get('mode') == 'premium' else 'Cracked'}", inline=True)
+    if info.get("software"):
+        e.add_field(name="البرنامج", value=f"{SOFTWARE_LABELS.get(info['software'], info['software'])} {info.get('version') or ''}".strip(), inline=True)
     e.add_field(name="مراقبة تلقائية", value="مفعّلة ✅" if info.get("keepalive") else "متوقفة", inline=True)
     e.set_footer(text=f"ID: {server_id}")
     return e
