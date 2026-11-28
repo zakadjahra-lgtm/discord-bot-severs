@@ -605,9 +605,10 @@ async def _create_flow(
         await say("⏳ السيرفر يعمل، ننتظر اكتمال التحميل...")
         await wait_ready(server_id)
 
-        if mode == "cracked":
-            await say("⚙️ ضبط وضع Cracked وإعادة التشغيل...")
-            await falix("PUT", f"/servers/{server_id}/properties", json={"properties": {"online-mode": "false"}})
+        if True:
+            online = "true" if mode == "premium" else "false"
+            await say(f"⚙️ ضبط `online-mode={online}` ({'Online' if mode == 'premium' else 'Offline'}) وإعادة التشغيل...")
+            await falix("PUT", f"/servers/{server_id}/properties", json={"properties": {"online-mode": online}})
             await power_with_retry(server_id, "restart", say)
             await asyncio.sleep(10)
             await wait_state(server_id)
@@ -629,7 +630,7 @@ async def _create_flow(
         kind = "Java 💻" if edition == "java" else "Bedrock 📱"
         text = (
             f"🎉 **سيرفرك جاهز!**\n"
-            f"• الاسم: **{name}** (`{server_id}`)\n• النوع: {kind} — {'أصلي (Premium)' if mode == 'premium' else 'Cracked'}\n"
+            f"• الاسم: **{name}** (`{server_id}`)\n• النوع: {kind} — {'أصلي (Online Mode)' if mode == 'premium' else 'مكرك (Offline Mode)'}\n"
             f"• البرنامج: {SOFTWARE_LABELS.get(software, 'Bedrock')}" + (f" {version}" if version else "") + "\n"
             f"• اللاعب: `{player}`\n• العنوان: `{address}`\n"
             f"أنت الآن مالك السيرفر في البوت: تحكم به بـ /start /stop /restart /status، وأضف `/plugins` و`/mods`."
@@ -734,11 +735,11 @@ class ModeView(OwnedView):
         else:
             await interaction.response.send_modal(CreateModal("bedrock", mode))
 
-    @discord.ui.button(label="أصلي (Premium) ✅", style=discord.ButtonStyle.success)
+    @discord.ui.button(label="أصلي (Online Mode) ✅", style=discord.ButtonStyle.success)
     async def premium(self, interaction: discord.Interaction, button: discord.ui.Button):
         await self._next(interaction, "premium")
 
-    @discord.ui.button(label="مكرك (Cracked) 🏴‍☠️", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label="مكرك (Offline Mode) 🏴‍☠️", style=discord.ButtonStyle.secondary)
     async def cracked(self, interaction: discord.Interaction, button: discord.ui.Button):
         await self._next(interaction, "cracked")
 
