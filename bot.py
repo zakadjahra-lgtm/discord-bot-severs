@@ -433,7 +433,15 @@ async def wait_ready(server_id, timeout=240) -> bool:
     return False
 
 
-async def power_with_retry(server_id, signal, say, timeout=420):
+async def dm(uid: int, text: str):
+    try:
+        user = await bot.fetch_user(uid)
+        await user.send(text[:1900])
+    except Exception:
+        pass
+
+
+async def power_with_retry(server_id, signal, say, timeout=420, notify=None):
     """Free-plan starts may need a quick verification: show the link and keep retrying."""
     end = time.time() + timeout
     warned = False
@@ -444,7 +452,10 @@ async def power_with_retry(server_id, signal, say, timeout=420):
         except FalixError as e:
             if e.code in ("verification_required", "approval_required", "approval_pending") and e.action_url:
                 if not warned:
-                    await say(f"🔐 يطلب Falix تحققاً سريعاً. افتح الرابط وأكمله (وسأعيد المحاولة تلقائياً):\n{e.action_url}")
+                    msg = f"🔐 يطلب Falix تحققاً سريعاً. افتح الرابط وأكمله (وسأعيد المحاولة تلقائياً):\n{e.action_url}"
+                    await say(msg)
+                    if notify:
+                        await notify(msg)
                     warned = True
             elif e.code not in ("conflict", "server_installing", "node_busy", "rate_limit_exceeded", "upstream_error", "service_unavailable"):
                 raise
@@ -600,7 +611,7 @@ async def _create_flow(
                 await asyncio.sleep(4)
 
         await say("✅ تم إنشاء السيرفر. جارٍ تشغيله لأول مرة (قد يأخذ دقائق)...")
-        await power_with_retry(server_id, "start", say)
+        await power_with_retry(server_id, "start", say, notify=lambda t: dm(uid, t))
         await wait_state(server_id)
         await say("⏳ السيرفر يعمل، ننتظر اكتمال التحميل...")
         await wait_ready(server_id)
@@ -615,7 +626,7 @@ async def _create_flow(
         if current != online:
             await say(f"⚙️ ضبط `online-mode={online}` ({'Online' if mode == 'premium' else 'Offline'}) وإعادة التشغيل...")
             await falix("PUT", f"/servers/{server_id}/properties", json={"properties": {"online-mode": online}})
-            await power_with_retry(server_id, "restart", say)
+            await power_with_retry(server_id, "restart", say, notify=lambda t: dm(uid, t))
             await asyncio.sleep(10)
             await wait_state(server_id)
             await wait_ready(server_id)
@@ -1121,6 +1132,49 @@ async def start_delete(interaction: discord.Interaction, server_id):
 @app_commands.autocomplete(server=server_autocomplete)
 async def delete_server_cmd(interaction: discord.Interaction, server: str):
     await start_delete(interaction, server)
+
+
+# ---------------------------------------------------------------------------
+# /verify : one-tap access to Falix's human verification, then start the server
+# (the verification itself must be completed by you in the browser)
+# ---------------------------------------------------------------------------
+class VerifyView(discord.ui.View):
+    def __init__(self, server_id, url: str):
+        super().__init__(timeout=900)
+        self.server_id = server_id
+        self.add_item(discord.ui.Button(label="افتح صفحة التحقق", emoji="🔐", url=url))
+
+    @discord.ui.button(label="أنهيت التحقق، شغّل السيرفر", emoji="🟢", style=discord.ButtonStyle.success)
+    async def retry(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await try_start(interaction, self.server_id, edit=True)
+
+
+async def try_start(interaction: discord.Interaction, server_id, edit: bool = False):
+    if not can_control(interaction.user.id, server_id):
+        await deny(interaction)
+        return
+    if not interaction.response.is_done():
+        await interaction.response.defer(ephemeral=True)
+    send = (lambda **kw: interaction.edit_original_response(**kw)) if edit else (lambda **kw: interaction.followup.send(ephemeral=True, **kw))
+    try:
+        await falix("POST", f"/servers/{server_id}/power", json={"signal": "start"})
+    except FalixError as e:
+        if e.action_url:
+            await send(
+                content="🔐 يطلب Falix تحققاً سريعاً قبل التشغيل. افتح الصفحة وأكمله، ثم اضغط الزر الأخضر.",
+                view=VerifyView(server_id, e.action_url),
+            )
+        else:
+            await send(content=fmt_err(e), view=None)
+        return
+    await send(content="🟢 تم إرسال أمر التشغيل. استخدم /panel لمتابعة الحالة.", view=None)
+
+
+@bot.tree.command(name="verify", description="تشغيل سيرفر مع رابط التحقق من Falix عند الحاجة")
+@app_commands.describe(server="اختر السيرفر")
+@app_commands.autocomplete(server=server_autocomplete)
+async def verify_cmd(interaction: discord.Interaction, server: str):
+    await try_start(interaction, server)
 
 
 @bot.tree.command(name="autorestart", description="إعادة تشغيل السيرفر تلقائياً بعد كل تثبيت إضافة أو مود")
