@@ -605,8 +605,14 @@ async def _create_flow(
         await say("⏳ السيرفر يعمل، ننتظر اكتمال التحميل...")
         await wait_ready(server_id)
 
-        if True:
-            online = "true" if mode == "premium" else "false"
+        online = "true" if mode == "premium" else "false"
+        current = None
+        try:  # restart (= another free-plan start / verification) only when the value really has to change
+            props = (await falix("GET", f"/servers/{server_id}/properties")).get("data", [])
+            current = next((p.get("value") for p in props if p.get("key") == "online-mode"), None)
+        except FalixError:
+            pass
+        if current != online:
             await say(f"⚙️ ضبط `online-mode={online}` ({'Online' if mode == 'premium' else 'Offline'}) وإعادة التشغيل...")
             await falix("PUT", f"/servers/{server_id}/properties", json={"properties": {"online-mode": online}})
             await power_with_retry(server_id, "restart", say)
