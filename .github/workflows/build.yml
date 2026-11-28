@@ -8,7 +8,7 @@ on:
     inputs:
       version:
         description: Release tag
-        default: v1.7.0
+        default: v1.7.1
 
 permissions:
   contents: write
@@ -31,7 +31,7 @@ jobs:
       - name: Stamp version into the exe
         shell: bash
         run: |
-          TAG="${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.version || 'v1.7.0' }}"
+          TAG="${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.version || 'v1.7.1' }}"
           sed -i "s/__VERSION__/${TAG}/" bot.py
           grep -n '^VERSION' bot.py
 
@@ -47,7 +47,7 @@ jobs:
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.version || 'v1.7.0' }}
-          name: FalixBot ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.version || 'v1.7.0' }}
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.version || 'v1.7.1' }}
+          name: FalixBot ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.version || 'v1.7.1' }}
           body: Windows exe. Put a .env file next to it (see README).
           files: dist/FalixBot.exe

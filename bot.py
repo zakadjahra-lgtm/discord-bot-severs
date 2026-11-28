@@ -394,6 +394,11 @@ JAVA_NAME = re.compile(r"^[A-Za-z0-9_]{3,16}$")
 BEDROCK_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ]{0,14}$")
 
 
+def full_address(addr: str) -> str:
+    """Falix gives the subdomain label; the default zone is falixsrv.me."""
+    return addr if "." in addr else f"{addr}.falixsrv.me"
+
+
 def make_subdomain(name: str) -> str:
     base = re.sub(r"[^a-z0-9]", "", name.lower())[:18] or "mc"
     return (base + "".join(random.choices(string.ascii_lowercase + string.digits, k=5)))[:30]
@@ -569,7 +574,7 @@ async def _create_flow(
                 return
             if status == "ready":
                 server_id = (job.get("server") or {}).get("id")
-                address = job.get("subdomain") or subdomain
+                address = full_address(job.get("subdomain") or subdomain)
                 break
         if not server_id:
             await say("⌛ استغرق الإنشاء وقتاً طويلاً. افحص /servers بعد قليل.")
@@ -874,7 +879,7 @@ async def panel_embed(server_id) -> discord.Embed:
     e = discord.Embed(title=f"🎛️ {info.get('name') or server_id}", color=STATE_COLORS.get(state, 0x95A5A6))
     e.add_field(name="الحالة", value=f"**{state}**{extra}", inline=True)
     if info.get("address"):
-        e.add_field(name="العنوان", value=f"`{info['address']}`", inline=True)
+        e.add_field(name="العنوان (IP)", value=f"`{full_address(info['address'])}`", inline=True)
     if info.get("edition"):
         kind = "Java" if info["edition"] == "java" else "Bedrock"
         e.add_field(name="النوع", value=f"{kind} • {'أصلي' if info.get('mode') == 'premium' else 'Cracked'}", inline=True)
