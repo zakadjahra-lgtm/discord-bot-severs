@@ -7,6 +7,7 @@ Secrets are read from environment variables or a .env file next to the program:
     DISCORD_TOKEN       - your Discord bot token
     FALIX_API_KEY       - your FalixNodes API key (flx_live_...)
     ALLOWED_USER_IDS    - comma separated Discord user IDs allowed to use the bot
+    FREAK_API_KEY / FREAK_PANEL_URL - (optional) FreakHosting game panel (ptlc_ key) for control commands
     MAX_SERVERS_PER_USER / ALLOW_PUBLIC_CREATE - limits for /create-server (default 1 / on)
     OPENAI_API_KEY      - (optional) OpenAI key for /ask; OPENAI_MODEL defaults to gpt-4o-mini
     AUTOSTART           - (optional) set to 0 to disable start-with-Windows
@@ -95,6 +96,8 @@ ALLOWED_USER_IDS = {
     int(x) for x in os.getenv("ALLOWED_USER_IDS", "").replace(" ", "").split(",") if x.isdigit()
 }
 API_BASE = "https://client.falixnodes.net/api/v2"
+FREAK_API_KEY = os.getenv("FREAK_API_KEY", "").strip()
+FREAK_PANEL_URL = os.getenv("FREAK_PANEL_URL", "https://games.freakhosting.com").strip().rstrip("/")
 MAX_SERVERS_PER_USER = int(os.getenv("MAX_SERVERS_PER_USER", "1") or 1)
 ALLOW_PUBLIC_CREATE = os.getenv("ALLOW_PUBLIC_CREATE", "1") != "0"
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
@@ -102,6 +105,10 @@ OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip()
 AI_SYSTEM_PROMPT = os.getenv(
     "AI_SYSTEM_PROMPT", "You are a helpful assistant inside a Discord bot. Reply in the user's language, concisely."
 )
+
+if FREAK_API_KEY and not FREAK_API_KEY.startswith("ptlc_"):
+    print("WARNING: FREAK_API_KEY does not start with ptlc_ - it is probably not a game-panel key "
+          "(create one at games.freakhosting.com/account/api).")
 
 if not DISCORD_TOKEN or not FALIX_API_KEY:
     print("ERROR: DISCORD_TOKEN and FALIX_API_KEY must be set (see .env.example).")
@@ -212,9 +219,99 @@ def server_id_of(s: dict):
     return s.get("id") or s.get("server_id")
 
 
+# --- FreakHosting (game panel, Pterodactyl-style client API). Control only: no create/delete/addons ---
+FREAK_PREFIX = "fh:"
+
+
+def is_freak(sid) -> bool:
+    return str(sid).startswith(FREAK_PREFIX)
+
+
+def freak_id(sid) -> str:
+    return str(sid)[len(FREAK_PREFIX):]
+
+
+async def _freak_request(method: str, path: str, text: bool = False, **kwargs):
+    headers = {
+        "Authorization": f"Bearer {FREAK_API_KEY}",
+        "Accept": "Application/vnd.pterodactyl.v1+json",
+        "Content-Type": "application/json",
+    }
+    url = f"{FREAK_PANEL_URL}/api/client{path}"
+    async with aiohttp.ClientSession(headers=headers, timeout=aiohttp.ClientTimeout(total=60)) as session:
+        async with session.request(method, url, **kwargs) as resp:
+            if resp.status >= 400:
+                try:
+                    body = await resp.json(content_type=None)
+                    err = ((body or {}).get("errors") or [{}])[0]
+                except Exception:
+                    err = {}
+                hint = " (المفتاح غير صالح للوحة الألعاب؟ لازم يبدأ بـ ptlc_)" if resp.status in (401, 403) else ""
+                raise FalixError(
+                    f"FreakHosting {err.get('code', 'error')}: {err.get('detail') or f'HTTP {resp.status}'}{hint}",
+                    err.get("code", "error"),
+                )
+            if text:
+                return await resp.text()
+            try:
+                return await resp.json(content_type=None)
+            except Exception:
+                return {}
+
+
+async def srv_power(sid, signal: str):
+    if is_freak(sid):
+        await _freak_request("POST", f"/servers/{freak_id(sid)}/power", json={"signal": signal})
+    else:
+        await falix("POST", f"/servers/{sid}/power", json={"signal": signal})
+
+
+async def srv_status(sid) -> dict:
+    """Returns {"data": {"state": ...}} for both hosts."""
+    if is_freak(sid):
+        body = await _freak_request("GET", f"/servers/{freak_id(sid)}/resources")
+        return {"data": {"state": (body.get("attributes") or {}).get("current_state", "unknown")}}
+    return await falix("GET", f"/servers/{sid}/status")
+
+
+async def srv_command(sid, command: str):
+    if is_freak(sid):
+        await _freak_request("POST", f"/servers/{freak_id(sid)}/command", json={"command": command})
+    else:
+        await falix("POST", f"/servers/{sid}/commands", json={"command": command})
+
+
+async def srv_log(sid, lines: int = 25) -> list:
+    if is_freak(sid):
+        txt = await _freak_request(
+            "GET", f"/servers/{freak_id(sid)}/files/contents", text=True, params={"file": "/logs/latest.log"}
+        )
+        return txt.splitlines()[-lines:]
+    body = await falix("GET", f"/servers/{sid}/console/log", params={"lines": lines})
+    return [str(x) for x in ((body.get("data") or {}).get("lines") or [])]
+
+
 async def list_servers():
-    body = await falix("GET", "/servers", params={"limit": 100})
-    return body.get("data", [])
+    out = []
+    tag = bool(FREAK_API_KEY)
+    try:
+        body = await falix("GET", "/servers", params={"limit": 100})
+        for s in body.get("data", []):
+            if tag:
+                s = dict(s, name=f"{s.get('name', '?')} • Falix")
+            out.append(s)
+    except FalixError:
+        if not FREAK_API_KEY:
+            raise
+    if FREAK_API_KEY:
+        try:
+            body = await _freak_request("GET", "", params={"per_page": 100})
+            for item in body.get("data", []):
+                a = item.get("attributes", {})
+                out.append({"id": FREAK_PREFIX + str(a.get("identifier")), "name": f"{a.get('name', '?')} • Freak"})
+        except FalixError as e:
+            print(f"[freakhosting] {e}")
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -329,7 +426,7 @@ async def power(interaction: discord.Interaction, server: str, signal: str, emoj
         return
     await interaction.response.defer(ephemeral=True)
     try:
-        await falix("POST", f"/servers/{server}/power", json={"signal": signal})
+        await srv_power(server, signal)
     except FalixError as e:
         await interaction.followup.send(fmt_err(e))
         return
@@ -379,7 +476,7 @@ async def status_cmd(interaction: discord.Interaction, server: str):
         return
     await interaction.response.defer(ephemeral=True)
     try:
-        body = await falix("GET", f"/servers/{server}/status")
+        body = await srv_status(server)
     except FalixError as e:
         await interaction.followup.send(fmt_err(e))
         return
@@ -464,7 +561,7 @@ async def power_with_retry(server_id, signal, say, timeout=420, notify=None):
 
 
 async def console(server_id, command: str):
-    await falix("POST", f"/servers/{server_id}/commands", json={"command": command})
+    await srv_command(server_id, command)
 
 
 VERSION_RE = re.compile(r"\d+\.\d+(?:\.\d+)?")
@@ -840,6 +937,9 @@ async def addon_command(interaction: discord.Interaction, server: str, name: str
     if not can_control(interaction.user.id, server):
         await deny(interaction)
         return
+    if is_freak(server):
+        await deny(interaction, "⚠️ الإضافات والمودات عبر البوت غير مدعومة على FreakHosting (Falix فقط).")
+        return
     await interaction.response.defer(ephemeral=True)
     info = DATA["servers"].get(str(server), {})
     search_type = "bedrock" if info.get("edition") == "bedrock" else kind
@@ -878,9 +978,8 @@ STATE_COLORS = {"running": 0x2ECC71, "starting": 0xF1C40F, "stopping": 0xE67E22,
 
 
 async def tail_log(server_id, lines=25) -> str:
-    body = await falix("GET", f"/servers/{server_id}/console/log", params={"lines": lines})
-    rows = (body.get("data") or {}).get("lines") or []
-    text = "\n".join(str(r) for r in rows).strip() or "(السجل فارغ)"
+    rows = await srv_log(server_id, lines)
+    text = "\n".join(rows).strip() or "(السجل فارغ)"
     return text[-1700:]
 
 
@@ -888,7 +987,7 @@ async def panel_embed(server_id) -> discord.Embed:
     info = DATA["servers"].get(str(server_id), {})
     state, extra = "unknown", ""
     try:
-        st = (await falix("GET", f"/servers/{server_id}/status")).get("data", {})
+        st = (await srv_status(server_id)).get("data", {})
         state = st.get("state", "unknown")
         if st.get("lifecycle_status"):
             extra = f"\nالمرحلة: {st['lifecycle_status']}"
@@ -957,7 +1056,7 @@ class PanelView(discord.ui.View):
     async def _power(self, interaction: discord.Interaction, signal: str):
         await interaction.response.defer()
         try:
-            await falix("POST", f"/servers/{self.server_id}/power", json={"signal": signal})
+            await srv_power(self.server_id, signal)
         except FalixError as e:
             await interaction.followup.send(fmt_err(e), ephemeral=True)
             return
@@ -1001,6 +1100,9 @@ class PanelView(discord.ui.View):
 
     @discord.ui.button(label="اللاعبون", emoji="👥", style=discord.ButtonStyle.secondary, row=1)
     async def b_players(self, interaction, button):
+        if is_freak(self.server_id):
+            await deny(interaction, "⚠️ قائمة اللاعبين غير مدعومة على FreakHosting. استخدم الكونسول: list")
+            return
         await interaction.response.defer(ephemeral=True)
         try:
             data = (await falix("GET", f"/servers/{self.server_id}/players/online")).get("data", [])
@@ -1115,6 +1217,9 @@ async def start_delete(interaction: discord.Interaction, server_id):
     if not can_control(interaction.user.id, server_id):
         await deny(interaction)
         return
+    if is_freak(server_id):
+        await deny(interaction, "⚠️ حذف السيرفرات عبر البوت غير مدعوم على FreakHosting (Falix فقط).")
+        return
     name = await server_display_name(server_id)
     text = (
         f"⚠️ **حذف السيرفر `{name}` نهائي ولا يمكن التراجع عنه.**\n"
@@ -1157,7 +1262,7 @@ async def try_start(interaction: discord.Interaction, server_id, edit: bool = Fa
         await interaction.response.defer(ephemeral=True)
     send = (lambda **kw: interaction.edit_original_response(**kw)) if edit else (lambda **kw: interaction.followup.send(ephemeral=True, **kw))
     try:
-        await falix("POST", f"/servers/{server_id}/power", json={"signal": "start"})
+        await srv_power(server_id, "start")
     except FalixError as e:
         if e.action_url:
             await send(
@@ -1217,9 +1322,9 @@ async def watchdog():
             if not info.get("keepalive"):
                 continue
             try:
-                st = (await falix("GET", f"/servers/{sid}/status")).get("data", {})
+                st = (await srv_status(sid)).get("data", {})
                 if st.get("state") == "offline" and not st.get("lifecycle_status"):
-                    await falix("POST", f"/servers/{sid}/power", json={"signal": "start"})
+                    await srv_power(sid, "start")
                     print(f"[watchdog] started {sid}")
             except FalixError as e:
                 if e.action_url and time.time() - notified.get(sid, 0) > 1800:
